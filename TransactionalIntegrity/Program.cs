@@ -13,21 +13,18 @@ public class Program
         // =========================================================================
         // 1. РЕГИСТРАЦИЯ СЕРВИСОВ В DI-КОНТЕЙНЕРЕ
         // =========================================================================
-
-        // Подключаем классические контроллеры (папка Controllers/)
         builder.Services.AddControllers();
-
         builder.Services.AddEndpointsApiExplorer();
+
         builder.Services.AddSwaggerGen(options =>
         {
             options.SwaggerDoc("v1", new()
             {
-                Title = "Лекция №9: Транзакционная целостность, ORM и уровни изоляции PostgreSQL 17",
+                Title = "Лекция №10: Архитектура MVCC, физическая структура страниц 8 КБ и механизмы блокировок в PostgreSQL 17",
                 Version = "v1",
-                Description = "Учебный стенд для магистров кибербезопасности: EF Core vs Dapper, SQL-инъекции, аномалии конкурентного доступа и SSI."
+                Description = "Учебный стенд для магистров кибербезопасности: XID, xmin/xmax, ctid, криминалистика страниц через pageinspect, Table/Row-level locks, Deadlock (40P01) и мониторинг pg_locks."
             });
 
-            // Подключаем отображение наших русских комментариев (<summary>) прямо в интерфейсе Swagger
             var xmlFilename = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
             var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFilename);
             if (File.Exists(xmlPath))
@@ -36,52 +33,31 @@ public class Program
             }
         });
 
-        // Подключаем Entity Framework Core + драйвер Npgsql для PostgreSQL 17.
-        // Строка подключения читается из файла appsettings.json ("DefaultConnection").
         var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
         builder.Services.AddDbContext<AppDbContext>(options =>
             options.UseNpgsql(connectionString));
 
         var app = builder.Build();
 
-        // Автоматическое применение миграций и проверка тестовых данных при старте:
-        // Как только вы нажмёте Run на "Ракете", приложение само создаст таблицы и начальные данные в PostgreSQL!
+        // Автоматическая подготовка БД при запуске:
+        // 1. Применяет миграции EF Core (создаёт таблицы Wallets и WalletAuditLogs + начальные данные).
+        // 2. Включает встроенное расширение PostgreSQL `pageinspect` для чтения сырых 8-килобайтных страниц с диска!
         using (var scope = app.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             try
             {
                 await db.Database.MigrateAsync();
-
-                // Гарантируем, что все 5 тестовых кошельков и 4 аналитика SOC присутствуют в БД
-                await db.Database.ExecuteSqlRawAsync("""
-                    INSERT INTO "Wallets" ("Id", "OwnerName", "Balance", "IsVip") VALUES
-                        (1, 'Alice', 1000.0, true),
-                        (2, 'Bob', 500.0, false),
-                        (3, 'Charlie_Corp', 50000.0, false),
-                        (4, 'Diana_Saver', 3200.0, false),
-                        (5, 'Evan_Trader', 12500.0, false)
-                    ON CONFLICT ("Id") DO NOTHING;
-
-                    INSERT INTO "SocAnalysts" ("Id", "Name", "IsOnDuty") VALUES
-                        (1, 'Officer_Max', true),
-                        (2, 'Officer_Kate', true),
-                        (3, 'Officer_Alex', false),
-                        (4, 'Officer_Olga', false)
-                    ON CONFLICT ("Id") DO NOTHING;
-
-                    SELECT setval(pg_get_serial_sequence('"Wallets"', 'Id'), GREATEST((SELECT MAX("Id") FROM "Wallets"), 5), true);
-                    SELECT setval(pg_get_serial_sequence('"SocAnalysts"', 'Id'), GREATEST((SELECT MAX("Id") FROM "SocAnalysts"), 4), true);
-                    """);
+                await db.Database.ExecuteSqlRawAsync("CREATE EXTENSION IF NOT EXISTS pageinspect;");
             }
             catch (Exception ex)
             {
-                app.Logger.LogWarning("Не удалось автоматически применить миграции (проверьте, запущен ли Docker): {Message}", ex.Message);
+                app.Logger.LogWarning("Не удалось подготовить БД при старте (проверьте, запущен ли Docker): {Message}", ex.Message);
             }
         }
 
         // =========================================================================
-        // 2. НАСТРОЙКА КОНВЕЙЕРА HTTP-ЗАПРОСОВ (Middleware Pipeline)
+        // 2. НАСТРОЙКА КОНВЕЙЕРА HTTP-ЗАПРОСОВ
         // =========================================================================
         if (app.Environment.IsDevelopment())
         {
@@ -89,12 +65,8 @@ public class Program
             app.UseSwaggerUI();
         }
 
-        // Перенаправляет HTTP -> HTTPS (работает на веб-сервере Kestrel / "Ракета")
         app.UseHttpsRedirection();
-
         app.UseAuthorization();
-
-        // Маршрутизация запросов на наши контроллеры (StandController, OrmDemoController, IsolationAnomaliesController)
         app.MapControllers();
 
         await app.RunAsync();

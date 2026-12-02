@@ -1,101 +1,93 @@
+using Dapper;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using TransactionalIntegrity.Data;
 
 namespace TransactionalIntegrity.Controllers;
 
 /// <summary>
-/// Контроллер управления учебным стендом (просмотр таблиц и сброс данных к начальному состоянию).
-/// Наследуется от ControllerBase — базового класса для всех Web API контроллеров в ASP.NET Core.
+/// Контроллер управления учебным стендом Лекции №10 (просмотр таблиц, системных полей и полный сброс БД).
 /// </summary>
 [ApiController]
 [Route("api/stand")]
 public class StandController : ControllerBase
 {
     private readonly AppDbContext _db;
+    private readonly string _connectionString;
 
-    /// <summary>
-    /// Внедрение зависимостей (Dependency Injection):
-    /// ASP.NET Core сам создаёт экземпляр AppDbContext и передаёт его в конструктор контроллера на каждый HTTP-запрос.
-    /// </summary>
-    public StandController(AppDbContext db)
+    public StandController(AppDbContext db, IConfiguration configuration)
     {
         _db = db;
+        _connectionString = configuration.GetConnectionString("DefaultConnection")!;
     }
 
     /// <summary>
-    /// Показать текущие балансы кошельков и список дежурных аналитиков SOC.
+    /// Показать текущее состояние кошельков (вместе со скрытыми колонками ctid, xmin, xmax) и журнал аудита ИБ.
     /// </summary>
     [HttpGet("state")]
     public async Task<IActionResult> GetState()
     {
-        var wallets = await _db.Wallets
-            .AsNoTracking()
-            .OrderBy(w => w.Id)
-            .ToListAsync();
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
 
-        var socAnalysts = await _db.SocAnalysts
+        var wallets = await conn.QueryAsync("""
+            SELECT
+                ctid::text AS "PhysicalAddressCtid",
+                xmin::text AS "CreatedByXmin",
+                xmax::text AS "DeletedOrLockedByXmax",
+                "Id",
+                "OwnerName",
+                "Balance",
+                "IsVip"
+            FROM "Wallets"
+            ORDER BY "Id";
+            """);
+
+        var auditLogs = await _db.WalletAuditLogs
             .AsNoTracking()
-            .OrderBy(a => a.Id)
+            .OrderByDescending(l => l.Id)
+            .Take(10)
             .ToListAsync();
 
         return Ok(new
         {
-            Message = "Текущее состояние таблиц в PostgreSQL",
+            Message = "Текущее состояние таблиц PostgreSQL 17 (с системными полями MVCC)",
             Wallets = wallets,
-            SocAnalysts = socAnalysts,
-            ActiveAnalystsOnDuty = socAnalysts.Count(a => a.IsOnDuty)
+            RecentAuditLogs = auditLogs
         });
     }
 
     /// <summary>
-    /// Сбросить базу данных к начальным значениям перед следующим опытом (Alice = 1000$, на смене SOC 2 аналитика).
+    /// Сбросить базу данных к эталонному состоянию (чистая нулевая страница 8 КБ: ячейки (0,1)..(0,5) и xmax = 0).
     /// </summary>
     [HttpPost("reset")]
     public async Task<IActionResult> ResetState()
     {
-        // 1. Удаляем всех добавленных во время тестов фантомных клиентов (оставляем только стартовые Id 1..5)
-        await _db.Wallets.Where(w => w.Id > 5).ExecuteDeleteAsync();
+        // TRUNCATE мгновенно пересоздаёт пустой файл страницы 0, чтобы Alice всегда начинала ровно с ячейки ctid = (0,1) и xmax = 0!
+        await _db.Database.ExecuteSqlRawAsync("""
+            TRUNCATE TABLE "WalletAuditLogs", "Wallets" RESTART IDENTITY CASCADE;
 
-        // 2. Возвращаем исходный баланс Alice (1000$, VIP) и остальных клиентов
-        await _db.Wallets.Where(w => w.Id == 1)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(w => w.Balance, 1000m)
-                .SetProperty(w => w.IsVip, true));
+            INSERT INTO "Wallets" ("Id", "OwnerName", "Balance", "IsVip") VALUES
+                (1, 'Alice', 1000.0, true),
+                (2, 'Bob', 500.0, false),
+                (3, 'Charlie_Corp', 50000.0, true),
+                (4, 'Diana_Saver', 3200.0, false),
+                (5, 'Evan_Trader', 12500.0, false);
 
-        await _db.Wallets.Where(w => w.Id == 2)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(w => w.Balance, 500m)
-                .SetProperty(w => w.IsVip, false));
+            INSERT INTO "WalletAuditLogs" ("Id", "WalletId", "EventDescription", "CreatedAtUtc") VALUES
+                (1, 1, 'Успешная аутентификация Alice (MFA подтверждён)', '2026-12-01T10:00:00Z'),
+                (2, 2, 'Успешная аутентификация Bob', '2026-12-01T10:05:00Z');
 
-        await _db.Wallets.Where(w => w.Id == 3)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(w => w.Balance, 50000m)
-                .SetProperty(w => w.IsVip, false));
-
-        await _db.Wallets.Where(w => w.Id == 4)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(w => w.Balance, 3200m)
-                .SetProperty(w => w.IsVip, false));
-
-        await _db.Wallets.Where(w => w.Id == 5)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(w => w.Balance, 12500m)
-                .SetProperty(w => w.IsVip, false));
-
-        // 3. Возвращаем ночную смену аналитиков SOC (Officer_Max и Officer_Kate на дежурстве, остальные дома)
-        await _db.SocAnalysts.Where(a => a.Id <= 2)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.IsOnDuty, true));
-
-        await _db.SocAnalysts.Where(a => a.Id > 2)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.IsOnDuty, false));
+            SELECT setval(pg_get_serial_sequence('"Wallets"', 'Id'), 5, true);
+            SELECT setval(pg_get_serial_sequence('"WalletAuditLogs"', 'Id'), 2, true);
+            """);
 
         return Ok(new
         {
-            Message = "Стенд успешно сброшен к начальному состоянию!",
-            AliceBalance = 1000m,
-            TotalWallets = 5,
-            SocAnalystsOnDuty = "Officer_Max (true), Officer_Kate (true)"
+            Message = "Стенд успешно сброшен! Нулевая страница 8 КБ чиста: ячейки (0,1)..(0,5) со статусом xmax = 0.",
+            WalletsRestored = "Alice (1000$), Bob (500$), Charlie_Corp (50000$), Diana_Saver (3200$), Evan_Trader (12500$)",
+            AuditLogsCount = 2
         });
     }
 }
