@@ -43,28 +43,50 @@ public class LocksHierarchyController : ControllerBase
     {
         string modeSql = useAccessExclusive ? "ACCESS EXCLUSIVE" : "SHARE";
 
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var tx = await conn.BeginTransactionAsync();
-
-        int backendPid = await conn.ExecuteScalarAsync<int>("SELECT pg_backend_pid();", transaction: tx);
-
-        await conn.ExecuteAsync($"LOCK TABLE \"Wallets\" IN {modeSql} MODE;", transaction: tx);
-
-        await Task.Delay(TimeSpan.FromSeconds(holdSeconds));
-
-        await tx.CommitAsync();
-
-        return Ok(new
+        try
         {
-            HolderBackendPid = backendPid,
-            TableLocked = "Wallets",
-            TableLockMode = modeSql,
-            HeldDurationSeconds = holdSeconds,
-            RealWorldTrigger = useAccessExclusive
-                ? "ALTER TABLE, DROP TABLE, TRUNCATE, VACUUM FULL — блокирует ВООБЩЕ ВСЁ, включая обычные SELECT (ACCESS SHARE)!"
-                : "CREATE INDEX (без слова CONCURRENTLY) — разрешает чтение SELECT, но полностью замораживает INSERT/UPDATE/DELETE!"
-        });
+            await using var conn = new NpgsqlConnection(_connectionString);
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            int backendPid = await conn.ExecuteScalarAsync<int>("SELECT pg_backend_pid();", transaction: tx);
+
+            await conn.ExecuteAsync($"LOCK TABLE \"Wallets\" IN {modeSql} MODE;", transaction: tx);
+
+            await Task.Delay(TimeSpan.FromSeconds(holdSeconds));
+
+            await tx.CommitAsync();
+
+            return Ok(new
+            {
+                HolderBackendPid = backendPid,
+                TableLocked = "Wallets",
+                TableLockMode = modeSql,
+                HeldDurationSeconds = holdSeconds,
+                RealWorldTrigger = useAccessExclusive
+                    ? "ALTER TABLE, DROP TABLE, TRUNCATE, VACUUM FULL — блокирует ВООБЩЕ ВСЁ, включая обычные SELECT (ACCESS SHARE)!"
+                    : "CREATE INDEX (без слова CONCURRENTLY) — разрешает чтение SELECT, но полностью замораживает INSERT/UPDATE/DELETE!"
+            });
+        }
+        catch (PostgresException pgEx) when (pgEx.SqlState == "57P01")
+        {
+            return Conflict(new
+            {
+                Status = "💥 СЕССИЯ ПРИНУДИТЕЛЬНО УНИЧТОЖЕНА АДМИНИСТРАТОРОМ (SQLSTATE 57P01)!",
+                PostgresErrorCode = pgEx.SqlState,
+                PostgresMessage = pgEx.MessageText,
+                Explanation = "Офицер ИБ / DBA вызвал pg_terminate_backend() для снятия зависшей блокировки таблицы. Транзакция автоматически откачена (ROLLBACK)!"
+            });
+        }
+        catch (NpgsqlException npgEx)
+        {
+            return Conflict(new
+            {
+                Status = "💥 СОЕДИНЕНИЕ РАЗОРВАНО АДМИНИСТРАТОРОМ СУБД (pg_terminate_backend)!",
+                Details = npgEx.Message,
+                Explanation = "Блокирующая транзакция была принудительно снята, все ожидавшие запросы разблокированы."
+            });
+        }
     }
 
     /// <summary>
@@ -150,35 +172,55 @@ public class LocksHierarchyController : ControllerBase
     {
         string lockClause = useForNoKeyUpdate ? "FOR NO KEY UPDATE" : "FOR UPDATE";
 
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var tx = await conn.BeginTransactionAsync();
-
-        // Выделяем реальный XID, чтобы блокировка отпечаталась в поле xmax на странице 8 КБ
-        string lockerXid = await conn.ExecuteScalarAsync<string>(
-            "SELECT pg_current_xact_id()::text;", transaction: tx) ?? "";
-
-        var wallet = await conn.QueryFirstAsync($"""
-            SELECT "Id", "OwnerName", "Balance"
-            FROM "Wallets"
-            WHERE "Id" = 1
-            {lockClause};
-            """, transaction: tx);
-
-        await Task.Delay(TimeSpan.FromSeconds(holdSeconds));
-
-        await tx.CommitAsync();
-
-        return Ok(new
+        try
         {
-            LockerTransactionXid = lockerXid,
-            LockedWallet = wallet,
-            RowLockModeUsed = lockClause,
-            HeldSeconds = holdSeconds,
-            ImpactOnForeignKeys = useForNoKeyUpdate
-                ? "✅ FOR NO KEY UPDATE совместим с FOR KEY SHARE — дочерние таблицы (журнал аудита ИБ, платежи) продолжают свободно вставлять записи!"
-                : "❌ FOR UPDATE блокирует даже FOR KEY SHARE — все INSERT в дочерние таблицы по этому кошельку замораживаются!"
-        });
+            await using var conn = new NpgsqlConnection(_connectionString);
+            await conn.OpenAsync();
+            await using var tx = await conn.BeginTransactionAsync();
+
+            // Выделяем реальный XID, чтобы блокировка отпечаталась в поле xmax на странице 8 КБ
+            string lockerXid = await conn.ExecuteScalarAsync<string>(
+                "SELECT pg_current_xact_id()::text;", transaction: tx) ?? "";
+
+            var wallet = await conn.QueryFirstAsync($"""
+                SELECT "Id", "OwnerName", "Balance"
+                FROM "Wallets"
+                WHERE "Id" = 1
+                {lockClause};
+                """, transaction: tx);
+
+            await Task.Delay(TimeSpan.FromSeconds(holdSeconds));
+
+            await tx.CommitAsync();
+
+            return Ok(new
+            {
+                LockerTransactionXid = lockerXid,
+                LockedWallet = wallet,
+                RowLockModeUsed = lockClause,
+                HeldSeconds = holdSeconds,
+                ImpactOnForeignKeys = useForNoKeyUpdate
+                    ? "✅ FOR NO KEY UPDATE совместим с FOR KEY SHARE — дочерние таблицы (журнал аудита ИБ, платежи) продолжают свободно вставлять записи!"
+                    : "❌ FOR UPDATE блокирует даже FOR KEY SHARE — все INSERT в дочерние таблицы по этому кошельку замораживаются!"
+            });
+        }
+        catch (PostgresException pgEx) when (pgEx.SqlState == "57P01")
+        {
+            return Conflict(new
+            {
+                Status = "💥 СЕССИЯ ПРИНУДИТЕЛЬНО УНИЧТОЖЕНА АДМИНИСТРАТОРОМ (SQLSTATE 57P01: pg_terminate_backend)!",
+                PostgresErrorCode = pgEx.SqlState,
+                PostgresMessage = pgEx.MessageText
+            });
+        }
+        catch (NpgsqlException npgEx)
+        {
+            return Conflict(new
+            {
+                Status = "💥 СОЕДИНЕНИЕ РАЗОРВАНО АДМИНИСТРАТОРОМ СУБД (pg_terminate_backend)!",
+                Details = npgEx.Message
+            });
+        }
     }
 
     /// <summary>

@@ -187,6 +187,9 @@ public class MvccInternalsController : ControllerBase
 
         await tx.CommitAsync();
 
+        // Выполняем лёгкое чтение после COMMIT, чтобы PostgreSQL сразу проставил Hint Bits (HEAP_XMAX_COMMITTED / HEAP_XMIN_COMMITTED) на странице 8 КБ
+        await conn.ExecuteScalarAsync<int>("""SELECT COUNT(*) FROM "Wallets";""");
+
         return Ok(new
         {
             ExecutingTransactionXid = currentXid,
@@ -214,6 +217,17 @@ public class MvccInternalsController : ControllerBase
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync();
+
+        int totalPages = await conn.ExecuteScalarAsync<int>(
+            """SELECT (pg_relation_size('"Wallets"') / current_setting('block_size')::int)::int;""");
+
+        if (pageNumber < 0 || pageNumber >= totalPages)
+        {
+            return BadRequest(new
+            {
+                Message = $"Страница №{pageNumber} не существует в таблице Wallets (сейчас физических страниц по 8 КБ: {totalPages}, доступные номера: 0..{Math.Max(0, totalPages - 1)})."
+            });
+        }
 
         // 1. Читаем 24-байтный заголовок физической страницы 8 КБ
         var header = await conn.QueryFirstAsync<RawPageHeaderDto>("""
